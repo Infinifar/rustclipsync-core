@@ -2,6 +2,7 @@
 """Run against an isolated local server/database, never a deployed service."""
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import socket
@@ -28,7 +29,6 @@ def main():
     project = Path(__file__).resolve().parents[1]
     subprocess.run(["cargo", "build", "--locked", "--example", "protocol_probe"], cwd=project, check=True)
     metadata = subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--no-deps"], cwd=project)
-    import json
     target = Path(json.loads(metadata)["target_directory"])
     probe = target / "debug/examples" / ("protocol_probe.exe" if os.name == "nt" else "protocol_probe")
     for allow_ws in (True, False):
@@ -60,7 +60,7 @@ def run_once(binary, probe, allow_ws):
             subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
                             "-keyout", str(key), "-out", str(cert)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-            counts = {"websocket": 0, "blocked": 0, "http_updates": 0, "gateway_faults": 0}
+            counts = {"websocket": 0, "blocked": 0, "http_updates": 0, "gateway_faults": 0, "lost_ack": 0}
             class Proxy(BaseHTTPRequestHandler):
                 protocol_version = "HTTP/1.1"
 
@@ -98,6 +98,15 @@ def run_once(binary, probe, allow_ws):
                             headers["Connection"] = "Upgrade"
                         connection.request(self.command, self.path, body=body, headers=headers)
                         response = connection.getresponse()
+                        if (not allow_ws and not counts["lost_ack"] and self.command == "PUT"
+                                and self.path.endswith("/sync-direction") and response.status == 200):
+                            update = json.loads(body)
+                            if update["direction"] == "RECEIVE_ONLY" and not update["paused"]:
+                                counts["lost_ack"] += 1
+                                self.send_response(503)
+                                self.send_header("Content-Length", "0")
+                                self.end_headers()
+                                return
                         if response.status == 101:
                             counts["websocket"] += 1
                         self.send_response(response.status)
@@ -136,6 +145,8 @@ def run_once(binary, probe, allow_ws):
             proxy.socket = tls.wrap_socket(proxy.socket, server_side=True)
             threading.Thread(target=proxy.serve_forever, daemon=True).start()
             env["RCS_CORE_DISPOSABLE_TEST"] = "1"
+            if not allow_ws:
+                env["RCS_CORE_DISPOSABLE_LOSE_ACK"] = "1"
             subprocess.run([str(probe), f"https://127.0.0.1:{proxy.server_port}"], env=env, check=True, timeout=120)
             assert counts["gateway_faults"] == 1, "expected one headerless 530 after direction confirmation"
             if allow_ws:
@@ -144,6 +155,7 @@ def run_once(binary, probe, allow_ws):
             else:
                 assert counts["blocked"] > 0 and counts["websocket"] == 0, "HTTP fallback was not exercised"
                 assert counts["http_updates"] > 0, "no HTTP direction update was accepted"
+                assert counts["lost_ack"] == 1, "expected a committed update hidden by a gateway fault"
             print("PASS: direction control via " + ("real WSS" if allow_ws else "HTTP fallback after blocked WSS"))
         finally:
             if proxy:

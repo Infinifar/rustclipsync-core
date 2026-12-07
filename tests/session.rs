@@ -1273,7 +1273,7 @@ fn absent_delivery_observes_global_revision_without_rebasing_existing_copy() {
     f.remote.publish("filtered-remote", false);
     f.remote.hide_delivery.store(true, Ordering::SeqCst);
     s.check().unwrap();
-    assert_eq!(s.persisted.state.cursor, 1);
+    assert_eq!(s.persisted.state.cursor, 0);
     assert_eq!(
         s.persisted.state.pending.as_ref().unwrap().base_revision,
         0,
@@ -1286,6 +1286,46 @@ fn absent_delivery_observes_global_revision_without_rebasing_existing_copy() {
         "a new copy may use the already observed revision"
     );
     assert_eq!(s.flush(0).unwrap(), Outcome::Uploaded);
+}
+
+#[test]
+fn delivery_restored_after_empty_metadata_survives_client_restart() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    s.check().unwrap();
+    f.remote.publish("eligible-after-recovery", false);
+    f.remote.data.lock().unwrap().revision = 9;
+    f.remote.hide_delivery.store(true, Ordering::SeqCst);
+    s.check().unwrap();
+    assert_eq!(s.pull(0, Instant::now()).unwrap(), Outcome::Current);
+    drop(s);
+
+    f.remote.hide_delivery.store(false, Ordering::SeqCst);
+    let mut s = f.open();
+    s.check().unwrap();
+    assert_eq!(s.pull(0, Instant::now()).unwrap(), Outcome::Downloaded);
+    s.flush(0).unwrap();
+    assert_eq!(s.persisted.state.cursor, 1);
+    assert_eq!(f.clipboard.writes.get(), 1);
+}
+
+#[test]
+fn expired_uncertain_upload_can_be_cancelled_without_sending_its_body() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    s.check().unwrap();
+    f.copy(&mut s, "abandoned-copy");
+    s.persisted.state.attempt().unwrap();
+    s.persisted.state.pending.as_mut().unwrap().copy.created_at = 0;
+    s.record_clear().unwrap();
+    drop(s);
+    let mut s = f.open();
+    f.clipboard.fail_on_snapshot.set(Some(1));
+
+    assert_eq!(s.flush(0).unwrap(), Outcome::Current);
+    assert!(!s.has_pending());
+    assert_eq!(f.remote.cancellations.load(Ordering::SeqCst), 1);
+    assert!(f.remote.data.lock().unwrap().sends.is_empty());
 }
 
 #[test]

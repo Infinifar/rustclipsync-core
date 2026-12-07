@@ -2,23 +2,25 @@
 
 [English](README.md) · 简体中文
 
-[RustClipSync Desktop](https://github.com/Infinifar/rustclipsync-desktop)（Windows/Linux）与
+[RustClipSync Desktop](https://github.com/Infinifar/rustclipsync-desktop)、
+[RustClipSync Mobile](https://github.com/Infinifar/rustclipsync-mobile) 与
 [Omaclipsync 插件](https://github.com/Infinifar/omaclipsync)使用的共享 Rust 同步引擎。
 提供协议 3 方向控制、持久化同步、加密状态、敏感收件箱和可选冲突恢复；
 客户端分别提供剪贴板、存储与凭据的平台适配层。
 
-## 0.4.0 正式发布
+## 0.4.1 正式发布
 
-[发布说明](releases/v0.4.0.md) · [GitHub Release](https://github.com/Infinifar/rustclipsync-core/releases/tag/v0.4.0)
+[发布说明](releases/v0.4.1.md) · [GitHub Release](https://github.com/Infinifar/rustclipsync-core/releases/tag/v0.4.1)
 
 | 组件 | 配套版本 |
 | --- | --- |
-| 服务端 | 3.0.0，协议 3 |
-| 共享 core | 0.4.0 |
-| Windows/Linux 桌面端 | 0.5.0 |
-| Omaclipsync | 0.4.0 |
+| 服务端 | 3.0.1，协议 3 |
+| 共享 core | 0.4.1 |
+| Windows/Linux 桌面端 | 0.5.3 |
+| 移动端 | 0.2.2 |
+| Omaclipsync | 0.4.2 |
 
-移动端与 Fcitx 输入法单独发布；切换共享服务端前请确认所用构建支持协议 3，否则继续使用服务端 2.0.0。Android 当前通过 Kotlin 独立实现协议。
+小企鹅输入法 0.1.6 通过 Kotlin 实现同一套协议。使用协议 2 的客户端搭配服务端 2.0.0。
 
 ## 功能总览
 
@@ -53,7 +55,7 @@
 
 没有 Wayland、WinUI、Windows API、Secret Service、托盘或文件路径依赖。构造会话会加载或创建加密状态，但不联网、不读取或写入剪贴板。宿主在专用工作线程串行调用同步方法；不要从 UI 线程调用阻塞网络操作。
 
-当前库版本 `0.4.0` 表示共享 Rust API 的版本，与服务端及客户端的正式产品版本独立。HTTP 统一使用 `/api/` 前缀，通过 `X-RCS-Protocol: 3` 协商最低协议版本。
+当前库版本 `0.4.1` 表示共享 Rust API 的版本，与服务端及客户端的正式产品版本独立。HTTP 统一使用 `/api/` 前缀，通过 `X-RCS-Protocol: 3` 标识协议版本。
 
 ## 适配边界
 
@@ -112,10 +114,11 @@ use rustclipsync_core::direction::SyncDirection;
 HTTPS 客户端维护一个 `/api/ws` 持久控制连接，Bearer 和协议版本通过请求头传入，
 不放入 URL。消息为 `SyncDirectionUpdate`、`SyncDirectionRevoke`，确认使用
 `SyncDirectionAck`，错误使用 `SyncDirectionError`。帧最多 4096 字节，控制操作有
-10 秒 I/O 总截止时间。控制锁不覆盖 HTTP 长轮询。HTTP 轮询上限 30 秒，首次发现/控制及降级可额外耗时
-最多 40 秒，停止和 join 仍须在 UI 线程外执行。控制 socket 复用已认证 HTTPS 发现的
+10 秒 I/O 总截止时间。控制确认完成后释放控制锁，再执行最长 30 秒的 HTTP 轮询。
+等待 Worker 退出应在 UI 线程之外。控制 socket 复用已认证 HTTPS 发现的
 peer 地址，避免额外无截止时间的系统 DNS 调用。WS 不可用或确认丢失时，以相同
-session/version/payload 通过 HTTP 重试，不盲目创建另一个会话；HTTP 也失败则保留未确认操作。
+session/version/payload 通过 HTTP 重试。HTTP 确认后沿用同一会话续租。回执丢失期间
+若用户改变方向，先用服务器当前版本核对已提交的操作，再上报最新选择。
 
 HTTP 降级和版本查询：
 
@@ -134,8 +137,9 @@ HTTP 降级和版本查询：
 `UNAUTHENTICATED`、`DEVICE_MISMATCH`、`VERSION_STALE`、`SESSION_REVOKED`、
 `SESSION_OFFLINE`、`RATE_LIMITED`、`INVALID_DIRECTION`、`DIRECTION_FORBIDDEN`。
 被新会话取代的旧 Worker 停止，不自动重新声明会话恢复旧方向；由宿主显式连接/方向修改
-重新开始。`SESSION_OFFLINE` 只表示当前在线租约过期，core 以新 GET+CAS 重连，
-不盲重试旧数据请求；旧在途请求的错误不能重置或冻结新会话。普通数据请求带已确认的 `X-RCS-Sync-Session`，登记、方向控制及取消旧上传不需要。
+重新开始。`SESSION_OFFLINE` 表示当前在线租约过期，core 在下一个数据请求之前以
+同一会话和新 CAS 版本续租。已被替换的会话或方向代际返回的结果会被丢弃。
+普通数据请求带已确认的 `X-RCS-Sync-Session`，登记、方向控制及取消旧上传分别鉴权。
 
 重连先上报最新方向并等待 ACK，再由服务端发送管理页面窗口内、满足条件的每设备最近一条。
 客户端不硬编码补发窗口，也不以全局当前消息绕过补发限制。窗口默认值、范围、零值及过期
@@ -144,8 +148,8 @@ HTTP 降级和版本查询：
 
 `RemoteState.revision` 仍是全局上传冲突版本；可空 `deliveryRevision` 是该设备获准接收
 消息的版本。通知 Worker 独立保留单调的已观察全局版本，宿主较小的接收游标不能回退
-它，避免被过滤元数据引起热轮询。合法补发即使早于全局版本也先处理，不能先跳过游标。无可接收消息时可前进已
-观察版本，但不静默重设已排队上传的基准。正文端点仍检查当前方向、会话和设备授权。
+它，避免被过滤元数据引起热轮询。合法补发处理完成后推进持久接收游标。空投递元数据
+可更新观察版本，也可为之后的新复制提供冲突基准。正文端点检查当前方向、会话和设备授权。
 持久化写入意图、skipped 确认、敏感私有收件箱和本地 generation 检查继续生效。
 
 自定义 `Transport` 新增必需方法 `set_sync_direction`、`ensure_sync_direction`、
@@ -214,7 +218,7 @@ python3 tests/server_e2e.py ../rustclipsync-server/target/release/rustclipsync-s
 相邻仓库本地开发可以使用：
 
 ```toml
-rustclipsync-core = { version = "=0.4.0", path = "../rustclipsync-core" }
+rustclipsync-core = { version = "=0.4.1", path = "../rustclipsync-core" }
 ```
 
 源码仓库为 [Infinifar/rustclipsync-core](https://github.com/Infinifar/rustclipsync-core)，以 MIT 许可证公开开源，尚未发布 crates.io 包。为了让 Omaclipsync 的独立检出和源码发布包仍可编译，它消费 `core/vendor/rustclipsync-core` 的自动导出快照：

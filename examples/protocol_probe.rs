@@ -162,5 +162,24 @@ fn main() {
     a.flush(0).unwrap();
     assert!(matches!(b.flush(0), Err(SyncError::Conflict)));
     assert_eq!(selection.0.borrow().as_ref().unwrap().0, "competing local");
+
+    if std::env::var_os("RCS_CORE_DISPOSABLE_LOSE_ACK").is_some() {
+        let before = b.remote.direction_status(&b.persisted).unwrap();
+        assert!(matches!(
+            b.set_sync_direction(SyncDirection::ReceiveOnly, false),
+            Err(SyncError::Remote(Error::Status(503)))
+        ));
+        let accepted = b.remote.direction_status(&b.persisted).unwrap();
+        assert_eq!(accepted.version, before.version + 1);
+        b.set_sync_direction(SyncDirection::ReceiveOnly, true)
+            .unwrap();
+        let paused = b.remote.direction_status(&b.persisted).unwrap();
+        assert_eq!(paused.session_id, before.session_id);
+        assert_eq!(paused.version, accepted.version + 1);
+        assert!(paused.paused);
+        b.revoke_sync_direction().unwrap();
+        assert!(b.remote.direction_status(&b.persisted).unwrap().revoked);
+        println!("PASS: a lost direction acknowledgment preserves the latest pause and logout");
+    }
     println!("PASS: gateway recovery, real HTTPS registration, latest-only synchronization, idempotency, clear/restart, echo, sensitive policy and conflict");
 }
